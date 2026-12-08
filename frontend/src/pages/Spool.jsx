@@ -79,7 +79,10 @@ export default function Spool() {
                 <td>{j.head_id}</td>
                 <td>{j.pages}</td>
                 <td>{j.queue_pos}</td>
-                <td>{j.status}</td>
+                <td>
+                  {j.status}
+                  {j.status === "挂起" && j.hang_cleared ? "（已摘标记·待回列）" : ""}
+                </td>
                 <td>{j.note}</td>
               </tr>
             ))}

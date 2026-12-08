@@ -30,6 +30,7 @@ export const api = {
   cancel: (id) => req(`/作业/${id}/取消`, { method: "POST" }),
   requeue: (id) => req(`/作业/${id}/重排队`, { method: "POST" }),
   jam: (body) => req("/纸道/卡纸", { method: "POST", body: JSON.stringify(body) }),
+  clearRelease: (id) => req(`/作业/${id}/清障放行`, { method: "POST" }),
   verify: () => req("/合缝"),
   events: () => req("/事记"),
   health: () => req("/健康"),

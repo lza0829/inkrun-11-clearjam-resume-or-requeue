@@ -17,6 +17,7 @@ class PolicyBody(BaseModel):
     jam_fate: str = "卡纸挂起"
     cancel_releases: bool = True
     requeue_front: bool = False
+    clear_mode: str = "自动回开打"
 
 
 class JamBody(BaseModel):
@@ -51,7 +52,10 @@ def api_policy():
 
 @router.put("/策略")
 def api_save_policy(body: PolicyBody):
-    return spool.save_policy(body.model_dump())
+    try:
+        return spool.save_policy(body.model_dump())
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @router.post("/作业")
@@ -97,6 +101,14 @@ def api_requeue(job_id: int):
 @router.post("/纸道/卡纸")
 def api_jam(body: JamBody):
     return spool.set_jam(body.jammed, body.note)
+
+
+@router.post("/作业/{job_id}/清障放行")
+def api_clear_release(job_id: int):
+    try:
+        return spool.clear_jam_release(job_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
 
 
 @router.get("/合缝")

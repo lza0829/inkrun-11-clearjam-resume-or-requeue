@@ -31,19 +31,26 @@ def get_policy():
         return one(con, "SELECT * FROM policy WHERE id = 1")
 
 
+CLEAR_MODES = ("自动回开打", "必须重排")
+
+
 def save_policy(body: dict):
+    clear_mode = body.get("clear_mode", "自动回开打")
+    if clear_mode not in CLEAR_MODES:
+        raise ValueError(f"清障放行档位须为 {CLEAR_MODES[0]} 或 {CLEAR_MODES[1]}")
     with db() as con:
         con.execute(
-            """UPDATE policy SET exclusive_mode=?, jam_fate=?, cancel_releases=?, requeue_front=?
+            """UPDATE policy SET exclusive_mode=?, jam_fate=?, cancel_releases=?, requeue_front=?, clear_mode=?
                WHERE id=1""",
             (
                 body.get("exclusive_mode", "独占开打"),
                 body.get("jam_fate", "卡纸挂起"),
                 1 if body.get("cancel_releases", True) else 0,
                 1 if body.get("requeue_front", False) else 0,
+                clear_mode,
             ),
         )
-        log(con, "策略", "假脱机策略已保存")
+        log(con, "策略", f"假脱机策略已保存 · 清障放行={clear_mode}")
         return one(con, "SELECT * FROM policy WHERE id = 1")
 
 
@@ -68,8 +75,8 @@ def start_print(job_id: int):
         job = one(con, "SELECT * FROM jobs WHERE id=?", (job_id,))
         if not job:
             raise ValueError("作业不存在")
-        if job["status"] not in ("排队", "挂起"):
-            raise ValueError(f"作业状态为{job['status']}，不能开打")
+        if job["status"] != "排队":
+            raise ValueError(f"作业状态为{job['status']}，须在假脱机排队列才能开打")
         paper = one(con, "SELECT * FROM paper_path WHERE id=1")
         if paper and paper["jammed"]:
             raise ValueError("纸道卡纸，禁止开打")
@@ -146,20 +153,79 @@ def set_jam(jammed: bool, note: str = ""):
                     con.execute("UPDATE heads SET state=? WHERE id=?", ("空闲", j["head_id"]))
                 else:
                     con.execute(
-                        "UPDATE jobs SET status=?, note=? WHERE id=?",
+                        "UPDATE jobs SET status=?, note=?, hang_cleared=0 WHERE id=?",
                         ("挂起", "卡纸挂起待清", j["id"]),
                     )
                     con.execute("UPDATE heads SET state=? WHERE id=?", ("卡纸", j["head_id"]))
             log(con, "卡纸", f"纸道卡纸 · 命运={fate}")
         else:
-            for h in rows(con, "SELECT * FROM heads WHERE state='卡纸'"):
-                lock = one(con, "SELECT * FROM locks WHERE head_id=?", (h["id"],))
-                if lock and lock["held"]:
-                    con.execute("UPDATE heads SET state=? WHERE id=?", ("开打中", h["id"]))
-                else:
-                    con.execute("UPDATE heads SET state=? WHERE id=?", ("空闲", h["id"]))
-            log(con, "清卡", "纸道卡纸已清除")
+            # 清卡只熄灯：机头态与作业命运一律走挂起区的清障放行，此处不拨机头，
+            # 否则会留下“闩仍占、态空闲”的合缝撕裂
+            log(con, "清卡", "纸道卡纸灯已灭，挂起作业待清障放行")
         return one(con, "SELECT * FROM paper_path WHERE id=1")
+
+
+def clear_jam_release(job_id: int):
+    """挂起区清障旁的放行。按清障放行档位二选一：
+    自动回开打——回开打中并继续占机头；必须重排——只摘挂起标记，释闩，须回列后才能再被取到。
+    逐笔隔离：只动指定作业，邻挂起不受影响。"""
+    with db() as con:
+        job = one(con, "SELECT * FROM jobs WHERE id=?", (job_id,))
+        if not job:
+            raise ValueError("作业不存在")
+        if job["status"] != "挂起":
+            raise ValueError(f"作业状态为{job['status']}，不在挂起区，不能清障放行")
+        if job.get("hang_cleared"):
+            raise ValueError("该笔已清障放行，请勿重复放行")
+        policy = one(con, "SELECT * FROM policy WHERE id=1")
+        mode = (policy or {}).get("clear_mode") or "自动回开打"
+        if mode not in CLEAR_MODES:
+            mode = "自动回开打"
+
+        paper = one(con, "SELECT * FROM paper_path WHERE id=1")
+        if paper and paper["jammed"]:
+            # 清障即灯灭：同一单事务内清掉卡纸灯，未提交则整体回滚
+            con.execute(
+                "UPDATE paper_path SET jammed=0, note=? WHERE id=1",
+                (f"清障放行作业#{job_id}",),
+            )
+
+        if mode == "必须重排":
+            # 只摘挂起标记：不回开打中，释独占，机头空闲，等回列
+            con.execute(
+                "UPDATE jobs SET hang_cleared=1, note=? WHERE id=?",
+                ("清障已摘挂起标记，待重排队", job_id),
+            )
+            con.execute(
+                "UPDATE locks SET job_id=NULL, held=0, since=NULL WHERE head_id=?",
+                (job["head_id"],),
+            )
+            con.execute("UPDATE heads SET state=? WHERE id=?", ("空闲", job["head_id"]))
+            log(
+                con,
+                "清障",
+                f"作业#{job_id} 清障放行 · 必须重排：摘挂起标记、释闩，须回列后再开打",
+            )
+        else:
+            # 自动回开打：保闩继续占机头，直接回开打中；闩必须仍挂在本作业上
+            lock = one(
+                con,
+                "SELECT * FROM locks WHERE head_id=? AND job_id=? AND held=1",
+                (job["head_id"], job_id),
+            )
+            if not lock:
+                raise ValueError("独占闩已不在本作业上，不能自动回开打")
+            con.execute(
+                "UPDATE jobs SET status=?, queue_pos=0, hang_cleared=0, note=? WHERE id=?",
+                ("开打中", "清障后自动回开打，继续占机头", job_id),
+            )
+            con.execute("UPDATE heads SET state=? WHERE id=?", ("开打中", job["head_id"]))
+            log(
+                con,
+                "清障",
+                f"作业#{job_id} 清障放行 · 自动回开打：回开打中并继续占机头",
+            )
+        return one(con, "SELECT * FROM jobs WHERE id=?", (job_id,))
 
 
 def cancel_job(job_id: int):
@@ -205,7 +271,7 @@ def requeue_job(job_id: int):
             mx = one(con, "SELECT COALESCE(MAX(queue_pos),0) AS m FROM jobs WHERE status='排队'")
             pos = int(mx["m"]) + 1
         con.execute(
-            "UPDATE jobs SET status=?, queue_pos=?, note=? WHERE id=?",
+            "UPDATE jobs SET status=?, queue_pos=?, note=?, hang_cleared=0 WHERE id=?",
             ("排队", pos, "重排队入列", job_id),
         )
         lock = one(con, "SELECT * FROM locks WHERE head_id=? AND job_id=?", (job["head_id"], job_id))
@@ -240,6 +306,35 @@ def verify_seam():
                     issues.append(f"机头 {lk['head_id']} 闩仍占，态却是空闲")
             if not lk["held"] and lk["head_state"] == "开打中":
                 issues.append(f"机头 {lk['head_id']} 无闩却显示开打中")
+        for j in jobs:
+            if j["status"] == "挂起":
+                head = one(con, "SELECT * FROM heads WHERE id=?", (j["head_id"],))
+                hstate = head["state"] if head else None
+                lk = one(
+                    con,
+                    "SELECT * FROM locks WHERE head_id=? AND held=1",
+                    (j["head_id"],),
+                )
+                if j.get("hang_cleared"):
+                    # 摘标记待回列：本作业不得再占闩；闩被别的作业合法复用不算撕裂
+                    if lk and lk["job_id"] == j["id"]:
+                        issues.append(
+                            f"作业#{j['id']} 已摘挂起标记须重排，却仍占着机头 {j['head_id']} 的闩"
+                        )
+                    elif not lk and hstate != "空闲":
+                        issues.append(
+                            f"作业#{j['id']} 已摘标记待回列，机头 {j['head_id']} 无主却呈{hstate}"
+                        )
+                else:
+                    # 卡纸挂起待清：闩应仍挂本作业，机头态应卡纸/开打中
+                    if not lk or lk["job_id"] != j["id"]:
+                        issues.append(
+                            f"作业#{j['id']} 挂起待清，机头 {j['head_id']} 的独占闩却不在本作业上"
+                        )
+                    elif hstate not in ("卡纸", "开打中"):
+                        issues.append(
+                            f"作业#{j['id']} 挂起待清，机头 {j['head_id']} 态却是{hstate}"
+                        )
         printing = [j for j in jobs if j["status"] == "开打中"]
         if printing and paper and not paper["sheet_in_path"] and not paper["jammed"]:
             issues.append("有开打中作业，纸道却无在途张")

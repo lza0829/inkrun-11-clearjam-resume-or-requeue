@@ -41,7 +41,7 @@ export default function StartPrint() {
     }
   }
 
-  const ready = jobs.filter((j) => j.status === "排队" || j.status === "挂起");
+  const ready = jobs.filter((j) => j.status === "排队");
   const active = jobs.filter((j) => j.status === "开打中");
 
   return (
@@ -78,7 +78,7 @@ export default function StartPrint() {
             ))}
             {!ready.length && (
               <tr>
-                <td colSpan={5}>没有排队或挂起作业</td>
+                <td colSpan={5}>没有排队作业（挂起须先清障放行并重排队）</td>
               </tr>
             )}
           </tbody>

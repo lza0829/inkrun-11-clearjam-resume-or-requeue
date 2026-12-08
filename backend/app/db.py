@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   pages INTEGER NOT NULL,
   status TEXT NOT NULL,
   queue_pos INTEGER NOT NULL DEFAULT 0,
-  note TEXT DEFAULT ''
+  note TEXT DEFAULT '',
+  hang_cleared INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS locks (
   head_id TEXT PRIMARY KEY,
@@ -37,7 +38,8 @@ CREATE TABLE IF NOT EXISTS policy (
   exclusive_mode TEXT NOT NULL,
   jam_fate TEXT NOT NULL,
   cancel_releases INTEGER NOT NULL,
-  requeue_front INTEGER NOT NULL
+  requeue_front INTEGER NOT NULL,
+  clear_mode TEXT NOT NULL DEFAULT '自动回开打'
 );
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -50,9 +52,20 @@ CREATE TABLE IF NOT EXISTS events (
 
 def connect() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=5.0)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA busy_timeout=5000")
     con.executescript(SCHEMA)
+    # 轻量迁移：旧库补新列，新库已是完整结构
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "hang_cleared" not in cols:
+        con.execute("ALTER TABLE jobs ADD COLUMN hang_cleared INTEGER NOT NULL DEFAULT 0")
+    pcols = {r["name"] for r in con.execute("PRAGMA table_info(policy)").fetchall()}
+    if "clear_mode" not in pcols:
+        con.execute(
+            "ALTER TABLE policy ADD COLUMN clear_mode TEXT NOT NULL DEFAULT '自动回开打'"
+        )
+    con.commit()
     return con
 
 
@@ -60,8 +73,13 @@ def connect() -> sqlite3.Connection:
 def db():
     con = connect()
     try:
+        # 立即拿写锁：清障放行与飞行中的回列互斥，避免两档对打
+        con.execute("BEGIN IMMEDIATE")
         yield con
         con.commit()
+    except Exception:
+        con.rollback()
+        raise
     finally:
         con.close()
 

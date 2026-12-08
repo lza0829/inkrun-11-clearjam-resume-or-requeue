@@ -26,6 +26,7 @@ export default function Requeue() {
         jam_fate: policy.jam_fate,
         cancel_releases: !!policy.cancel_releases,
         requeue_front: front,
+        clear_mode: policy.clear_mode || "自动回开打",
       });
       setPolicy(next);
       setMsg("重排队插队策略已保存");
@@ -79,7 +80,10 @@ export default function Requeue() {
               <tr key={j.id}>
                 <td>{j.id}</td>
                 <td>{j.title}</td>
-                <td>{j.status}</td>
+                <td>
+                  {j.status}
+                  {j.hang_cleared ? "（已摘挂起标记）" : ""}
+                </td>
                 <td>
                   <button type="button" onClick={() => requeue(j.id)}>
                     重排队

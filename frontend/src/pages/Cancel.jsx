@@ -26,6 +26,7 @@ export default function Cancel() {
         jam_fate: policy.jam_fate,
         cancel_releases: release,
         requeue_front: !!policy.requeue_front,
+        clear_mode: policy.clear_mode || "自动回开打",
       });
       setPolicy(next);
       setMsg("取消是否释放独占已保存");
